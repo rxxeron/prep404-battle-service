@@ -122,50 +122,109 @@ export class RedisService {
   }
 
   /**
-   * Record a score. `member` is a stable identity (`user:<id>` or
-   * `guest:<sessionId>`), never a display name, so two learners with the same
-   * name and college cannot overwrite each other. The display name is stored
-   * beside it for rendering.
+   * Record a score atomically with first-write-wins (NX) semantics and return
+   * the authoritative rank and participant count in one Redis Lua round-trip.
+   * `member` is a stable identity (`user:<id>` or `guest:<sessionId>`), never a
+   * display name, so two learners with the same name and college cannot
+   * overwrite each other.
    */
-  async submitExamScore(examId: string, member: string, displayName: string, score: number, timeTakenSeconds: number): Promise<void> {
+  async submitExamScoreAndGetRank(
+    examId: string,
+    member: string,
+    displayName: string,
+    score: number,
+    timeTakenSeconds: number,
+  ): Promise<{ rank: number; totalCandidates: number; inserted: boolean }> {
     const key = `leaderboard:v2:exam:${examId}`;
     const namesKey = `leaderboard:v2:names:${examId}`;
     const compositeScore = RedisService.encodeLeaderboardScore(score, timeTakenSeconds);
 
     if (this.isConnected) {
+      const lua = `
+        local added = redis.call('ZADD', KEYS[1], 'NX', ARGV[1], ARGV[2])
+        if added == 1 or redis.call('HEXISTS', KEYS[2], ARGV[2]) == 0 then
+          redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+        end
+        local r = redis.call('ZREVRANK', KEYS[1], ARGV[2])
+        local total = redis.call('ZCARD', KEYS[1])
+        return { r or 0, total, added }
+      `;
       try {
-        await this.client.multi()
-          .zadd(key, compositeScore, member)
-          .hset(namesKey, member, displayName)
-          .exec();
-        return;
+        const res = (await this.client.eval(
+          lua,
+          2,
+          key,
+          namesKey,
+          String(compositeScore),
+          member,
+          displayName,
+        )) as [number | string, number | string, number | string];
+        return {
+          rank: Number(res[0]) + 1,
+          totalCandidates: Math.max(1, Number(res[1])),
+          inserted: Number(res[2]) === 1,
+        };
       } catch (err) { this.onRedisError(err); }
     }
 
     if (!this.zsets.has(key)) {
       this.zsets.set(key, new Map());
     }
-    this.zsets.get(key)!.set(member, compositeScore);
+    const set = this.zsets.get(key)!;
+    let inserted = false;
+    if (!set.has(member)) {
+      set.set(member, compositeScore);
+      inserted = true;
+    }
     if (!this.leaderboardNames.has(examId)) this.leaderboardNames.set(examId, new Map());
-    this.leaderboardNames.get(examId)!.set(member, displayName);
+    const names = this.leaderboardNames.get(examId)!;
+    if (inserted || !names.has(member)) {
+      names.set(member, displayName);
+    }
+
+    const sorted = Array.from(set.entries()).sort((a, b) => b[1] - a[1]);
+    const idx = sorted.findIndex(([id]) => id === member);
+    return {
+      rank: idx >= 0 ? idx + 1 : 1,
+      totalCandidates: Math.max(1, set.size),
+      inserted,
+    };
+  }
+
+  /**
+   * Record a score using first-write-wins (NX) semantics.
+   */
+  async submitExamScore(examId: string, member: string, displayName: string, score: number, timeTakenSeconds: number): Promise<void> {
+    await this.submitExamScoreAndGetRank(examId, member, displayName, score, timeTakenSeconds);
   }
 
   async getTopExamRankers(examId: string, limit = 50): Promise<Array<{ name: string; score: number; rank: number }>> {
+    if (limit <= 0) return [];
     const key = `leaderboard:v2:exam:${examId}`;
     const namesKey = `leaderboard:v2:names:${examId}`;
 
     if (this.isConnected) {
+      const lua = `
+        local rows = redis.call('ZREVRANGE', KEYS[1], 0, tonumber(ARGV[1]), 'WITHSCORES')
+        local out = {}
+        for i = 1, #rows, 2 do
+          local member = rows[i]
+          local score = rows[i + 1]
+          local name = redis.call('HGET', KEYS[2], member) or 'Candidate'
+          table.insert(out, member)
+          table.insert(out, score)
+          table.insert(out, name)
+        end
+        return out
+      `;
       try {
-        const results = await this.client.zrevrange(key, 0, limit - 1, 'WITHSCORES');
-        const members: string[] = [];
-        for (let i = 0; i < results.length; i += 2) members.push(results[i]);
-        const names = members.length ? await this.client.hmget(namesKey, ...members) : [];
+        const res = (await this.client.eval(lua, 2, key, namesKey, String(limit - 1))) as string[];
         const rankers: Array<{ name: string; score: number; rank: number }> = [];
-        for (let i = 0; i < results.length; i += 2) {
+        for (let i = 0; i < res.length; i += 3) {
           rankers.push({
-            name: names[i / 2] || 'Candidate',
-            score: RedisService.decodeLeaderboardScore(parseFloat(results[i + 1])),
-            rank: (i / 2) + 1,
+            name: res[i + 2] || 'Candidate',
+            score: RedisService.decodeLeaderboardScore(parseFloat(res[i + 1])),
+            rank: (i / 3) + 1,
           });
         }
         return rankers;
@@ -262,14 +321,28 @@ export class RedisService {
     const queueKey = `queue:battle:${track}:${mode}`;
 
     if (this.isConnected) {
+      const lua = `
+        while true do
+          local opp = redis.call('RPOP', KEYS[1])
+          if not opp then
+            break
+          end
+          if opp ~= ARGV[1] then
+            return opp
+          end
+        end
+        local items = redis.call('LRANGE', KEYS[1], 0, -1)
+        for i = 1, #items do
+          if items[i] == ARGV[1] then
+            return false
+          end
+        end
+        redis.call('LPUSH', KEYS[1], ARGV[1])
+        return false
+      `;
       try {
-        const opponentId = await this.client.rpop(queueKey);
-        if (opponentId && opponentId !== userId) {
-          return opponentId;
-        } else {
-          await this.client.lpush(queueKey, userId);
-          return null;
-        }
+        const opp = (await this.client.eval(lua, 1, queueKey, userId)) as string | null;
+        return opp || null;
       } catch (err) { this.onRedisError(err); }
     }
 
@@ -277,11 +350,15 @@ export class RedisService {
       this.lists.set(queueKey, []);
     }
     const q = this.lists.get(queueKey)!;
-    const opponent = q.pop();
-    if (opponent && opponent !== userId) {
-      return opponent;
+    while (q.length > 0) {
+      const opponent = q.pop();
+      if (opponent && opponent !== userId) {
+        return opponent;
+      }
     }
-    q.unshift(userId);
+    if (!q.includes(userId)) {
+      q.unshift(userId);
+    }
     return null;
   }
 

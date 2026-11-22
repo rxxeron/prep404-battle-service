@@ -11,22 +11,70 @@ export const leaderboardRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
 ) => {
   const { db, redis } = opts;
 
-  // 4. Live Exam Leaderboard from Redis
+  // 4. Live Exam Leaderboard from Redis (with cold-start Postgres hydration & stampede lock)
   app.get('/api/v1/exam/:id/leaderboard', async (req: FastifyRequest<{ Params: { id: string }; Querystring: { limit?: string } }>, reply) => {
     const { id: examId } = req.params;
     if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
     const parsedLimit = Number.parseInt(req.query.limit || '50', 10);
     const limit = Number.isFinite(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 50;
     try {
-      const availability = await db.query(`SELECT 1 FROM public.exams WHERE id=$1::uuid AND is_active=true
-        AND (starts_at IS NULL OR starts_at<=now()) AND (ends_at IS NULL OR ends_at>now())`, [examId]);
+      const availability = await db.query(
+        `SELECT 1 FROM public.exams
+         WHERE id=$1::uuid AND is_active=true AND COALESCE(is_draft, false) = false
+           AND (starts_at IS NULL OR starts_at<=now()) AND (ends_at IS NULL OR ends_at>now())`,
+        [examId],
+      );
       if (!availability.rowCount) return reply.status(404).send({ error: 'Exam not found' });
     } catch (err: any) {
       if (err.code === '22P02') return reply.status(400).send({ error: 'Invalid exam identifier' });
       req.log.error({ err }, 'Exam leaderboard availability check failed');
       return reply.status(503).send({ error: 'Exam leaderboard is temporarily unavailable' });
     }
-    const topRankers = await redis.getTopExamRankers(examId, limit);
+
+    let topRankers = await redis.getTopExamRankers(examId, limit);
+    if (topRankers.length === 0) {
+      const lockKey = `leaderboard:hydrate:${examId}`;
+      let locked = false;
+      try {
+        locked = await redis.acquireLock(lockKey, 10);
+        if (locked) {
+          const rows = await db.query(
+            `SELECT s.user_id AS "userId",
+                    COALESCE(s.candidate_name, u.full_name, 'Candidate') AS "candidateName",
+                    NULLIF(COALESCE(s.candidate_institution, u.institution_name, ''), '') AS "institution",
+                    s.score,
+                    COALESCE(s.time_taken_seconds, 0) AS "timeTakenSeconds"
+             FROM public.exam_submissions s
+             LEFT JOIN public.users u ON u.id = s.user_id
+             WHERE s.exam_id = $1::uuid AND s.is_practice = false
+             ORDER BY s.score DESC, s.time_taken_seconds ASC
+             LIMIT 200`,
+            [examId],
+          );
+          for (const row of rows.rows) {
+            const displayName = row.institution
+              ? `${row.candidateName} (${row.institution})`
+              : row.candidateName;
+            await redis.submitExamScore(
+              examId,
+              `user:${row.userId}`,
+              displayName,
+              Number(row.score || 0),
+              Number(row.timeTakenSeconds || 0),
+            );
+          }
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      } catch (err) {
+        req.log.warn({ err, examId }, 'Exam leaderboard cold-start hydration failed');
+      } finally {
+        if (locked) await redis.releaseLock(lockKey).catch(() => undefined);
+      }
+      topRankers = await redis.getTopExamRankers(examId, limit);
+    }
+
+    reply.header('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
     return { success: true, examId, topRankers };
   });
 
@@ -34,10 +82,33 @@ export const leaderboardRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
   // OVERALL NATIONAL LEADERBOARD (ACROSS ALL UNIVERSITIES)
   // Overall preparation index, model test performance & metrics
   // =========================================================================
-  app.get('/api/v1/leaderboard/overall', async (_req, reply: FastifyReply) => {
+  app.get('/api/v1/leaderboard/overall', async (req, reply: FastifyReply) => {
     if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
 
+    const cacheKey = 'leaderboard:overall:v1';
     try {
+      const cached = await redis.get(cacheKey);
+      if (cached) {
+        reply.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
+        return reply.send(JSON.parse(cached));
+      }
+    } catch (_) {}
+
+    const lockKey = 'leaderboard:overall:lock';
+    let locked = false;
+    try {
+      locked = await redis.acquireLock(lockKey, 10);
+      if (!locked) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        try {
+          const cached = await redis.get(cacheKey);
+          if (cached) {
+            reply.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
+            return reply.send(JSON.parse(cached));
+          }
+        } catch (_) {}
+      }
+
       const query = `
         SELECT 
           s.user_id AS "userId",
@@ -64,7 +135,7 @@ export const leaderboardRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
       `;
       const res = await db.query(query);
 
-      let rankings = res.rows.map((row, idx) => ({
+      const rankings = res.rows.map((row, idx) => ({
         rank: idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `#${idx + 1}`,
         name: row.name,
         badge: row.badge,
@@ -76,14 +147,23 @@ export const leaderboardRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
         score: `${row.avgScore} avg (${row.accuracyPct}% Acc)`,
       }));
 
-      return {
+      const payload = {
         success: true,
         rankings,
         available: rankings.length > 0,
         generatedAt: new Date().toISOString(),
       };
+
+      await redis.set(cacheKey, JSON.stringify(payload), 60).catch((err) => {
+        req.log.warn({ err }, 'Unable to cache overall leaderboard payload');
+      });
+
+      reply.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
+      return payload;
     } catch (err: any) {
       return sendInternalError(reply, err);
+    } finally {
+      if (locked) await redis.releaseLock(lockKey).catch(() => undefined);
     }
   });
 };
