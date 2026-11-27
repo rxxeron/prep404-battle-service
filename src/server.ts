@@ -39,6 +39,8 @@ const getSslConfig = () => {
   if (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'true') {
     return { rejectUnauthorized: true };
   }
+  if (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false') return { rejectUnauthorized: false };
+  if (process.env.NODE_ENV === 'production' && DATABASE_URL.includes('supabase.com')) return { rejectUnauthorized: true };
   return DATABASE_URL.includes('supabase.com') ? { rejectUnauthorized: false } : undefined;
 };
 
@@ -58,7 +60,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     logger: true,
     genReqId: (req) => (req.headers['x-request-id'] as string) || crypto.randomUUID(),
     requestIdHeader: 'x-request-id',
-    trustProxy: true,
+    trustProxy: process.env.TRUST_PROXY === 'true' ? true : (process.env.TRUST_PROXY && !Number.isNaN(parseInt(process.env.TRUST_PROXY, 10)) ? parseInt(process.env.TRUST_PROXY, 10) : false),
   });
 
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
@@ -83,7 +85,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(rateLimit, {
     max: parseInt(process.env.RATE_LIMIT_MAX || '600', 10),
     timeWindow: '1 minute',
-    allowList: ['127.0.0.1', '::1'],
+    allowList: process.env.NODE_ENV === 'production' ? [] : ['127.0.0.1', '::1'],
   });
 
   const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
