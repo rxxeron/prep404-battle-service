@@ -1,8 +1,53 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { Pool } from 'pg';
 import { RedisService } from '../redis/redis.service';
 import { sendInternalError } from '../services/http_errors';
 export type ExamRouteOptions = { db: Pool; redis: RedisService };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Load ranked (non-practice) submissions for an exam from Postgres into the
+ * Redis ZSET. ZADD NX keeps it idempotent: members already ranked live are
+ * left untouched, missing ones are filled in. Returns rows considered.
+ */
+export async function hydrateExamLeaderboard(db: Pool, redis: RedisService, examId: string, limit = 200): Promise<number> {
+  const rows = await db.query(
+    `SELECT s.user_id AS "userId",
+            COALESCE(s.candidate_name, u.full_name, 'Candidate') AS "candidateName",
+            NULLIF(COALESCE(s.candidate_institution, u.institution_name, ''), '') AS "institution",
+            s.score,
+            COALESCE(s.time_taken_seconds, 0) AS "timeTakenSeconds"
+     FROM public.exam_submissions s
+     LEFT JOIN public.users u ON u.id = s.user_id
+     WHERE s.exam_id = $1::uuid AND s.is_practice = false AND s.user_id IS NOT NULL
+     ORDER BY s.score DESC, s.time_taken_seconds ASC
+     LIMIT $2`,
+    [examId, limit],
+  );
+  for (const row of rows.rows) {
+    const displayName = row.institution
+      ? `${row.candidateName} (${row.institution})`
+      : row.candidateName;
+    await redis.submitExamScore(
+      examId,
+      `user:${row.userId}`,
+      displayName,
+      Number(row.score || 0),
+      Number(row.timeTakenSeconds || 0),
+    );
+  }
+  return rows.rowCount ?? rows.rows.length;
+}
+
+function internalSecretMatches(provided: unknown): boolean {
+  const expected = process.env.LEADERBOARD_REFRESH_SECRET?.trim();
+  if (!expected || typeof provided !== 'string' || !provided) return false;
+  const a = createHash('sha256').update(provided).digest();
+  const b = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(a, b);
+}
 
 /** Live per-exam leaderboard (Redis) and the overall national leaderboard (Postgres). */
 export const leaderboardRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
@@ -38,31 +83,7 @@ export const leaderboardRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
       try {
         locked = await redis.acquireLock(lockKey, 10);
         if (locked) {
-          const rows = await db.query(
-            `SELECT s.user_id AS "userId",
-                    COALESCE(s.candidate_name, u.full_name, 'Candidate') AS "candidateName",
-                    NULLIF(COALESCE(s.candidate_institution, u.institution_name, ''), '') AS "institution",
-                    s.score,
-                    COALESCE(s.time_taken_seconds, 0) AS "timeTakenSeconds"
-             FROM public.exam_submissions s
-             LEFT JOIN public.users u ON u.id = s.user_id
-             WHERE s.exam_id = $1::uuid AND s.is_practice = false
-             ORDER BY s.score DESC, s.time_taken_seconds ASC
-             LIMIT 200`,
-            [examId],
-          );
-          for (const row of rows.rows) {
-            const displayName = row.institution
-              ? `${row.candidateName} (${row.institution})`
-              : row.candidateName;
-            await redis.submitExamScore(
-              examId,
-              `user:${row.userId}`,
-              displayName,
-              Number(row.score || 0),
-              Number(row.timeTakenSeconds || 0),
-            );
-          }
+          await hydrateExamLeaderboard(db, redis, examId, 200);
         } else {
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
@@ -76,6 +97,40 @@ export const leaderboardRoutes: FastifyPluginAsync<ExamRouteOptions> = async (
 
     reply.header('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
     return { success: true, examId, topRankers };
+  });
+
+  // Internal (not routed by the gateway): n8n calls this after an exam
+  // submission so the live ZSET is re-hydrated from Postgres and the cached
+  // overall leaderboard is invalidated. Protected by LEADERBOARD_REFRESH_SECRET.
+  app.post('/internal/v1/leaderboard/exam/:id/refresh', async (
+    req: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply,
+  ) => {
+    if (!process.env.LEADERBOARD_REFRESH_SECRET?.trim()) {
+      return reply.status(503).send({ error: 'Leaderboard refresh is not configured.' });
+    }
+    if (!internalSecretMatches(req.headers['x-prep404-internal-secret'])) {
+      return reply.status(401).send({ error: 'Unauthorized' });
+    }
+    const examId = req.params.id;
+    if (!UUID_RE.test(examId)) return reply.status(400).send({ error: 'Invalid exam identifier' });
+    if (!db) return reply.status(503).send({ error: 'Database service unavailable' });
+
+    const lockKey = `leaderboard:hydrate:${examId}`;
+    let locked = false;
+    try {
+      locked = await redis.acquireLock(lockKey, 30);
+      if (!locked) return reply.status(202).send({ success: true, examId, status: 'refresh_in_progress' });
+      const hydrated = await hydrateExamLeaderboard(db, redis, examId, 5000);
+      await redis.del('leaderboard:overall:v1').catch(() => false);
+      const totalCandidates = await redis.getExamTotalParticipants(examId).catch(() => null);
+      return reply.send({ success: true, examId, hydrated, totalCandidates, refreshedAt: new Date().toISOString() });
+    } catch (err: any) {
+      req.log.error({ err, examId }, 'Exam leaderboard refresh failed');
+      return reply.status(503).send({ error: 'Leaderboard refresh failed' });
+    } finally {
+      if (locked) await redis.releaseLock(lockKey).catch(() => undefined);
+    }
   });
 
   // =========================================================================

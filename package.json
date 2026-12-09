@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
-    "test": "tsx test/leaderboard_concurrency.test.ts"
+    "test": "tsx test/leaderboard_concurrency.test.ts && tsx test/elo_matchmaking.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^9.0.1",

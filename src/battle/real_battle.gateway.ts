@@ -3,6 +3,7 @@ import { Pool } from 'pg';
 import { randomUUID } from 'crypto';
 import { verifySupabaseAccessToken } from '../services/supabase_auth.service';
 import { RedisService } from '../redis/redis.service';
+import { DEFAULT_RATING, matchWindow, pairQueue, pickOpponentIndex, updateElo } from './elo';
 
 export interface DuelQuestion {
   id: string;
@@ -24,6 +25,10 @@ export interface PlayerSession {
   hasAnswered: boolean;
   selectedOption?: string;
   roundPoints: number;
+  /** Elo rating loaded when the learner joins the ranked queue. */
+  rating?: number;
+  /** Epoch ms when the learner entered the matchmaking queue. */
+  queuedAt?: number;
 }
 
 export interface PrivateRoomParticipant {
@@ -54,7 +59,13 @@ export interface DuelRoom {
   roundTimer?: NodeJS.Timeout;
   timeRemainingSeconds: number;
   isActive?: boolean;
+  /** Only queue-matched human 1v1 duels move Elo ratings. */
+  rated?: boolean;
+  ratingApplied?: boolean;
 }
+
+/** How often waiting learners are re-checked as their rating window widens. */
+export const MATCHMAKING_SWEEP_MS = 1_000;
 
 /** Per-socket message budget: enough for real play, far below a flood. */
 export const BATTLE_MESSAGE_LIMIT = 30;
@@ -69,10 +80,23 @@ export class RealBattleGateway {
   private privateRooms: Map<string, PrivateRoom> = new Map();
   private activeRooms: Map<string, DuelRoom> = new Map();
   private socketRooms: Map<WebSocket, string> = new Map();
+  private queueMeta: Map<string, { university: string; program: string }> = new Map();
+  private matchmakingTimer?: NodeJS.Timeout;
 
   constructor(db: Pool, redis?: RedisService) {
     this.db = db;
     this.redis = redis;
+    this.matchmakingTimer = setInterval(() => {
+      void this.sweepQueues().catch((err) => {
+        console.error('[RealBattleGateway] Matchmaking sweep failed:', (err as Error).message);
+      });
+    }, MATCHMAKING_SWEEP_MS);
+    this.matchmakingTimer.unref?.();
+  }
+
+  public dispose(): void {
+    if (this.matchmakingTimer) clearInterval(this.matchmakingTimer);
+    this.matchmakingTimer = undefined;
   }
 
   public handleConnection(socket: WebSocket): void {
@@ -143,29 +167,40 @@ export class RealBattleGateway {
         switch (type) {
           case 'JOIN_QUEUE': {
             const { university = 'BRACU', program = 'eng' } = payload;
+            // A learner waits in at most one queue at a time.
+            this.removeFromQueues(currentSession);
             currentSession = await this.createPlayerSession(socket, authenticatedUserId, publicPlayerId!);
+            currentSession.rating = await this.getRating(authenticatedUserId);
+            currentSession.queuedAt = Date.now();
 
             const queueKey = `${university.toUpperCase()}:${program.toLowerCase()}`;
-            if (!this.waitingQueues.has(queueKey)) {
-              this.waitingQueues.set(queueKey, []);
-            }
+            if (!this.queueMeta.has(queueKey)) this.queueMeta.set(queueKey, { university, program });
 
-            const queue = this.waitingQueues.get(queueKey)!;
+            const queue = this.waitingQueues.get(queueKey) || [];
             const activeQueue = queue.filter(p => p.socket.readyState === WebSocket.OPEN && p.userId !== authenticatedUserId);
             this.waitingQueues.set(queueKey, activeQueue);
 
-            if (activeQueue.length > 0) {
-              const opponent = activeQueue.shift()!;
+            // Elo matchmaking: closest rating inside ±150, widening +100 every 5s of waiting.
+            const opponentIndex = pickOpponentIndex(
+              this.toQueued(currentSession),
+              activeQueue.map(p => this.toQueued(p)),
+              Date.now(),
+            );
+
+            if (opponentIndex !== -1) {
+              const [opponent] = activeQueue.splice(opponentIndex, 1);
               const roomId = randomUUID();
               currentRoomId = roomId;
 
-              await this.startDuelMatch(roomId, university, program, currentSession, opponent);
+              await this.startDuelMatch(roomId, university, program, currentSession, opponent, { rated: true });
             } else {
               activeQueue.push(currentSession);
               this.safeSend(socket, {
                 type: 'QUEUE_WAITING',
                 university: university.toUpperCase(),
                 program,
+                rating: currentSession.rating,
+                ratingWindow: matchWindow(0),
                 message: `Searching for live candidate targeting ${university.toUpperCase()} (${program})...`,
               });
             }
@@ -362,6 +397,7 @@ export class RealBattleGateway {
 
           case 'START_BOT_MATCH': {
             const { university = 'BRACU', program = 'eng' } = payload;
+            this.removeFromQueues(currentSession);
             currentSession = await this.createPlayerSession(socket, authenticatedUserId, publicPlayerId!);
 
             const botSession: PlayerSession = {
@@ -452,8 +488,10 @@ export class RealBattleGateway {
         if (room) {
           if (room.players.length <= 2) {
             const opponent = room.players.find(p => p.userId !== currentSession!.userId) || room.player1;
+            room.isActive = false;
             if (room.players.every(p => !p.userId.startsWith('bot_'))) {
               void this.persistBattleResult(room, opponent.userId, 'forfeit');
+              void this.applyRatingResult(room, opponent.userId);
             }
             this.safeSend(opponent.socket, {
               type: 'OPPONENT_FORFEIT',
@@ -575,16 +613,145 @@ export class RealBattleGateway {
     university: string,
     program: string,
     player1: PlayerSession,
-    player2: PlayerSession
+    player2: PlayerSession,
+    options: { rated?: boolean } = {},
   ): Promise<void> {
-    await this.startMultiplayerMatch(roomId, university, program, [player1, player2]);
+    await this.startMultiplayerMatch(roomId, university, program, [player1, player2], options);
+  }
+
+  private toQueued(p: PlayerSession) {
+    return {
+      userId: p.userId,
+      rating: p.rating ?? DEFAULT_RATING,
+      queuedAt: p.queuedAt ?? Date.now(),
+    };
+  }
+
+  /** Re-pair waiting learners as their acceptable rating window widens over time. */
+  private sweeping = false;
+
+  private async sweepQueues(): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      await this.sweepQueuesOnce();
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  private async sweepQueuesOnce(): Promise<void> {
+    const now = Date.now();
+    for (const [queueKey, queue] of [...this.waitingQueues.entries()]) {
+      const active = queue.filter(p => p.socket && p.socket.readyState === WebSocket.OPEN);
+      if (active.length < 2) {
+        this.waitingQueues.set(queueKey, active);
+        continue;
+      }
+      const entries = active.map(session => ({ ...this.toQueued(session), session }));
+      const { pairs, remaining } = pairQueue(entries, now);
+      this.waitingQueues.set(queueKey, remaining.map(e => e.session));
+      const meta = this.queueMeta.get(queueKey) || {
+        university: queueKey.split(':')[0],
+        program: queueKey.split(':')[1] || 'eng',
+      };
+      for (const [a, b] of pairs) {
+        await this.startDuelMatch(randomUUID(), meta.university, meta.program, b.session, a.session, { rated: true });
+      }
+    }
+  }
+
+  /** Current Elo rating for a learner; 1200 when unrated or the table is unavailable. */
+  private async getRating(userId: string): Promise<number> {
+    try {
+      const res = await this.db.query(
+        'SELECT rating FROM public.battle_ratings WHERE user_id=$1::uuid LIMIT 1',
+        [userId],
+      );
+      const rating = Number(res.rows[0]?.rating);
+      return Number.isFinite(rating) && rating > 0 ? rating : DEFAULT_RATING;
+    } catch (err) {
+      console.error('[RealBattleGateway] Rating lookup failed:', (err as Error).message);
+      return DEFAULT_RATING;
+    }
+  }
+
+  /**
+   * Apply a standard Elo (K=32) update after a ranked human-vs-human 1v1 result.
+   * Idempotent per battle via battle_rating_events; both rating rows are locked
+   * so concurrent results for the same learner serialize.
+   */
+  private async applyRatingResult(room: DuelRoom, winnerUserId: string | null): Promise<void> {
+    if (!room.rated || room.ratingApplied) return;
+    if (room.players.length !== 2 || room.players.some(p => p.userId.startsWith('bot_'))) return;
+    room.ratingApplied = true;
+
+    const [a, b] = room.players;
+    const scoreA: 0 | 0.5 | 1 = winnerUserId === null ? 0.5 : winnerUserId === a.userId ? 1 : 0;
+    const client = await this.db.connect().catch((err) => {
+      console.error('[RealBattleGateway] Rating update could not connect:', (err as Error).message);
+      return null;
+    });
+    if (!client) return;
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO public.battle_ratings (user_id) VALUES ($1::uuid), ($2::uuid)
+         ON CONFLICT (user_id) DO NOTHING`,
+        [a.userId, b.userId],
+      );
+      const locked = await client.query(
+        `SELECT user_id::text AS "userId", rating FROM public.battle_ratings
+         WHERE user_id = ANY($1::uuid[]) ORDER BY user_id FOR UPDATE`,
+        [[a.userId, b.userId]],
+      );
+      const current = new Map<string, number>(locked.rows.map((r: any) => [String(r.userId), Number(r.rating)]));
+      const ratingA = current.get(a.userId) ?? DEFAULT_RATING;
+      const ratingB = current.get(b.userId) ?? DEFAULT_RATING;
+      const next = updateElo(ratingA, ratingB, scoreA);
+
+      const event = await client.query(
+        `INSERT INTO public.battle_rating_events
+           (battle_id, player_a, player_b, score_a, rating_a_before, rating_b_before, rating_a_after, rating_b_after)
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8)
+         ON CONFLICT (battle_id) DO NOTHING
+         RETURNING battle_id`,
+        [room.roomId, a.userId, b.userId, scoreA, ratingA, ratingB, next.ratingA, next.ratingB],
+      );
+      if (!event.rowCount) {
+        await client.query('ROLLBACK');
+        return;
+      }
+
+      const applyRow = (userId: string, rating: number, score: number) => client.query(
+        `UPDATE public.battle_ratings
+         SET rating=$2, games_played=games_played+1,
+             wins=wins+$3, losses=losses+$4, draws=draws+$5, updated_at=now()
+         WHERE user_id=$1::uuid`,
+        [userId, rating, score === 1 ? 1 : 0, score === 0 ? 1 : 0, score === 0.5 ? 1 : 0],
+      );
+      await applyRow(a.userId, next.ratingA, scoreA);
+      await applyRow(b.userId, next.ratingB, 1 - scoreA);
+      await client.query('COMMIT');
+
+      a.rating = next.ratingA;
+      b.rating = next.ratingB;
+      this.safeSend(a.socket, { type: 'RATING_UPDATED', rating: next.ratingA, delta: next.deltaA, opponentRating: next.ratingB });
+      this.safeSend(b.socket, { type: 'RATING_UPDATED', rating: next.ratingB, delta: next.deltaB, opponentRating: next.ratingA });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      console.error('[RealBattleGateway] Rating update failed:', (err as Error).message);
+    } finally {
+      client.release();
+    }
   }
 
   private async startMultiplayerMatch(
     roomId: string,
     university: string,
     program: string,
-    players: PlayerSession[]
+    players: PlayerSession[],
+    options: { rated?: boolean } = {},
   ): Promise<void> {
     // 100% Database-Driven: Fetch 2-3 questions per section from PostgreSQL
     const questions = await this.fetchMultiSectionQuestionsFromDb(university, program, 3);
@@ -600,6 +767,10 @@ export class RealBattleGateway {
       currentRoundIndex: -1,
       timeRemainingSeconds: 15,
       isActive: true,
+      rated: options.rated === true
+        && questions.length > 0
+        && players.length === 2
+        && players.every(p => !p.userId.startsWith('bot_')),
     };
 
     if (players.every(p => !p.userId.startsWith('bot_'))) {
@@ -634,6 +805,7 @@ export class RealBattleGateway {
         name: o.name,
         college: o.college,
         score: o.score,
+        ...(room.rated && o.rating !== undefined ? { rating: o.rating } : {}),
       }));
 
       this.safeSend(p.socket, {
@@ -646,6 +818,8 @@ export class RealBattleGateway {
         totalPlayers: players.length,
         totalRounds: questions.length,
         sections,
+        ranked: room.rated === true,
+        ...(room.rated && p.rating !== undefined ? { yourRating: p.rating } : {}),
       });
     }
 
@@ -825,6 +999,7 @@ export class RealBattleGateway {
 
     if (room.players.every(p => !p.userId.startsWith('bot_'))) {
       void this.persistBattleResult(room, winner ? winner.userId : null, 'finished');
+      void this.applyRatingResult(room, winner ? winner.userId : null);
     }
 
     const leaderboard = sortedPlayers.map((p, idx) => ({

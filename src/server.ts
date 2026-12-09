@@ -106,6 +106,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(jwt, { secret: JWT_SECRET });
 
   const realBattleGateway = new RealBattleGateway(db, redisService);
+  app.addHook('onClose', async () => realBattleGateway.dispose());
   const wss = new WebSocketServer({ server: app.server, path: '/ws/battle', maxPayload: 8 * 1024 });
   wss.on('connection', (socket) => {
     realBattleGateway.handleConnection(socket);
